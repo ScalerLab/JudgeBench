@@ -7,159 +7,128 @@
 
 from abc import ABC, abstractmethod
 from typing import List, Dict
-import os
 
+import litellm
 import backoff
-import openai
-import anthropic
 
 
 class ChatAPI(ABC):
+    """Abstract base class for model chat APIs."""
 
     @abstractmethod
-    def __init__(self, model):
+    def __init__(self, model: str, api_base: str = None, api_key: str = None):
+        """Initialize the ChatAPI with a model name and optional API configuration.
+
+        Parameters
+        ----------
+        model : str
+            The name of the model to use.
+        api_base : str, optional
+            The base URL for the API.
+        api_key : str, optional
+            The API key for authentication.
+        """
         pass
 
     @abstractmethod
-    async def chat(self, messages):
+    async def chat(self, messages: List[Dict[str, str]], **kwargs) -> str:
+        """Send a list of messages to the model and get a response.
+
+        Parameters
+        ----------
+        messages : List[Dict[str, str]]
+            The conversation history as a list of message objects.
+        **kwargs
+            Additional arguments for the chat completion request.
+
+        Returns
+        -------
+        str
+            The model's response text.
+        """
         pass
 
 
-class OpenAIAPI(ChatAPI):
+class LiteLLMAPI(ChatAPI):
+    """API implementation using LiteLLM to support various model providers."""
 
-    def __init__(self, model: str):
-        self.model = model
-        self.client = openai.AsyncClient(
-            api_key=os.environ.get("OPENAI_API_KEY"))
+    def __init__(self, model: str, api_base: str = None, api_key: str = None):
+        """Initialize the LiteLLM API client.
 
-    @backoff.on_exception(backoff.fibo, (openai.OpenAIError), max_tries=5, max_value=30)
-    async def chat(self, messages: List[Dict[str, str]], **kwargs) -> str:
-        
-        if self.model.startswith("o1"):
-            if messages[0]["role"] == "system":
-                system_message = messages.pop(0)["content"]
-                user_message = messages[0]["content"]
-                messages[0] = {
-                    "role": "user",
-                    "content": f"<|BEGIN_SYSTEM_MESSAGE|>\n{system_message.strip()}\n<|END_SYSTEM_MESSAGE|>\n\n{user_message}"
-                }
+        Parameters
+        ----------
+        model : str
+            The name of the model to use.
+        api_base : str, optional
+            The base URL for the API (e.g., for local vLLM or Ollama).
+        api_key : str, optional
+            The API key for authentication.
 
-            response = await self.client.chat.completions.create(
-                model=self.model,
-                messages=messages,
+        Raises
+        ------
+        ValueError
+            If the model name is empty or None.
+        """
+        if not model:
+            raise ValueError(
+                "Model name must be provided and follow LiteLLM rules (e.g., 'gpt-4', 'anthropic/claude-3-opus')."
             )
-        
-        else:   
-            response = await self.client.chat.completions.create(
-                model=self.model,
-                messages=messages,
-                **kwargs,
-            )
-        return response.choices[0].message.content
-
-
-class AnthropicAPI(ChatAPI):
-
-    def __init__(self, model: str):
         self.model = model
-        self.client = anthropic.AsyncClient(
-            api_key=os.environ.get("ANTHROPIC_API_KEY"))
+        self.api_base = api_base
+        self.api_key = api_key
+        # LiteLLM uses environment variables for configuration (OPENAI_API_KEY, ANTHROPIC_API_KEY, etc.)
+        # but also supports passing api_base/api_key directly in completion calls.
 
-    @backoff.on_exception(backoff.fibo, anthropic.AnthropicError, max_tries=5, max_value=30)
+    @backoff.on_exception(backoff.fibo, (Exception), max_tries=5, max_value=30)
     async def chat(self, messages: List[Dict[str, str]], **kwargs) -> str:
-        
-        if messages[0]["role"] == "system":
-            system_message = messages[0]["content"]
-            messages = messages[1:]
-        else:
-            system_message = ""
+        """Send a chat completion request via LiteLLM.
 
-        response = await self.client.messages.create(
-            model=self.model,
-            messages=messages,
-            system=system_message,
-            # max_tokens=8192, # 4096 for claude-3-*
-            **kwargs,
-        )
-        
-        return response.content[0].text
+        Parameters
+        ----------
+        messages : List[Dict[str, str]]
+            The list of messages for the conversation.
+        **kwargs
+            Additional parameters for the LiteLLM completion call.
 
+        Returns
+        -------
+        str
+            The generated response content.
+        """
+        if self.api_base:
+            kwargs.setdefault("api_base", self.api_base)
+        if self.api_key:
+            kwargs.setdefault("api_key", self.api_key)
 
-class GeminiAPI(OpenAIAPI):
-    """Google Gemini API.
-    
-    Models include gemini-1.5-pro-001 etc.
-    """
-    def __init__(self, model: str):
-        import google.auth
-        import google.auth.transport.requests
-
-        # Programmatically get an access token, need to setup your google cloud account properly,
-        # and get `gcloud auth application-default login` to be run first
-        creds, _project = google.auth.default()
-        auth_req = google.auth.transport.requests.Request()
-        creds.refresh(auth_req)
-        # Note: the credential lives for 1 hour by default (https://cloud.google.com/docs/authentication/token-types#at-lifetime); after expiration, it must be refreshed.
-
-        project_id = creds.quota_project_id
-        # Pass the Vertex endpoint and authentication to the OpenAI SDK
-        self.model = f"google/{model}"
-        self.client = openai.AsyncClient(
-            base_url=f"https://us-central1-aiplatform.googleapis.com/v1beta1/projects/{project_id}/locations/us-central1/endpoints/openapi",
-            api_key=creds.token,
-        )
-
-    @backoff.on_exception(backoff.fibo, (openai.OpenAIError), max_tries=10, max_value=30)
-    async def chat(self, messages: List[Dict[str, str]], **kwargs) -> str:
-        response = await self.client.chat.completions.create(
-            model=self.model,
-            messages=messages,
-            **kwargs,
-        )
-        message = response.choices[0].message
-        if message is None:
-            # This happens for Google Gemini under high concurrency
-            raise openai.OpenAIError("No response from Google Gemini")
-        return message.content
-
-
-class TogetherAPI(ChatAPI):
-
-    def __init__(self, model: str):
-        self.model = model
-        self.client = openai.AsyncClient(
-            api_key=os.environ.get("TOGETHER_API_KEY"),
-            base_url="https://api.together.xyz/v1"
-        )
-
-    @backoff.on_exception(backoff.fibo, (openai.OpenAIError), max_tries=5, max_value=30)
-    async def chat(self, messages: List[Dict[str, str]], **kwargs) -> str:
-        response = await self.client.chat.completions.create(
+        response = await litellm.acompletion(
             model=self.model,
             messages=messages,
             **kwargs,
         )
         return response.choices[0].message.content
-    
 
-class LocalAPI(ChatAPI):
-
-    def __init__(self, model: str):
-        self.model = model
-        self.client = openai.AsyncClient(base_url="http://localhost:8000/v1", api_key="EMPTY")
-
-    @backoff.on_exception(backoff.fibo, (openai.OpenAIError), max_tries=5, max_value=30)
-    async def chat(self, messages: List[Dict[str, str]], **kwargs) -> str:
-        response = await self.client.chat.completions.create(
-            model=self.model,
-            messages=messages,
-            **kwargs,
-        )
-        return response.choices[0].message.content
-    
-    @backoff.on_exception(backoff.fibo, (openai.OpenAIError), max_tries=5, max_value=30)
+    @backoff.on_exception(backoff.fibo, (Exception), max_tries=5, max_value=30)
     async def complete(self, prompt: str, **kwargs) -> str:
-        response = await self.client.completions.create(
+        """Send a raw completion request via LiteLLM.
+
+        Parameters
+        ----------
+        prompt : str
+            The raw prompt to complete.
+        **kwargs
+            Additional parameters for the completion.
+
+        Returns
+        -------
+        str
+            The generated completion text.
+        """
+        if self.api_base:
+            kwargs.setdefault("api_base", self.api_base)
+        if self.api_key:
+            kwargs.setdefault("api_key", self.api_key)
+
+        response = await litellm.atext_completion(
             model=self.model,
             prompt=prompt,
             **kwargs,
@@ -167,13 +136,23 @@ class LocalAPI(ChatAPI):
         return response.choices[0].text
 
 
-def get_chat_api_from_model(model: str) -> ChatAPI:
-    if model.startswith("gpt") or model.startswith("o1"):
-        return OpenAIAPI(model)
-    if model.startswith("claude"):
-        return AnthropicAPI(model)
-    if model.startswith("gemini"):
-        return GeminiAPI(model)
-    if model == "meta-llama/Meta-Llama-3.1-405B-Instruct":
-        return TogetherAPI(model + "-turbo")
-    return LocalAPI(model)
+def get_chat_api_from_model(
+    model: str, api_base: str = None, api_key: str = None
+) -> ChatAPI:
+    """Factory function to get the LiteLLMAPI for any given model.
+
+    Parameters
+    ----------
+    model : str
+        The model identifier.
+    api_base : str, optional
+        The base URL for the API.
+    api_key : str, optional
+        The API key for authentication.
+
+    Returns
+    -------
+    ChatAPI
+        An instance of LiteLLMAPI.
+    """
+    return LiteLLMAPI(model, api_base=api_base, api_key=api_key)
